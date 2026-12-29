@@ -1,0 +1,6 @@
+{
+  "name": "Relay",
+  "description": "WhatsApp-style messaging app with Supabase auth, group chats, voice notes, media sharing, and OpenStreetMap location pins.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
