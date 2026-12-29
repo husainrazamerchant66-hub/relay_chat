@@ -186,10 +186,12 @@ class SupabaseClient(
 
         val profile = runCatching { fetchProfileById(session.user.id) }.getOrNull()
         val hydrated = if (profile != null) {
+            val signedAvatar = resolveAvatarUrl(profile.avatarUrl)
             session.copy(
                 user = session.user.copy(
                     displayName = profile.displayName.ifBlank { session.user.displayName },
-                    username = profile.username.ifBlank { normalizedUsername }
+                    username = profile.username.ifBlank { normalizedUsername },
+                    avatarUrl = signedAvatar
                 )
             )
         } else {
@@ -204,6 +206,116 @@ class SupabaseClient(
         }
         saveSession(hydrated)
         hydrated
+    }
+
+    suspend fun updatePassword(newPassword: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureConfigured()
+            require(newPassword.length >= 6) {
+                "Password must be at least 6 characters."
+            }
+            val token = requireAccessToken()
+            val payload = JSONObject().apply { put("password", newPassword) }
+            val request = Request.Builder()
+                .url("$rawUrl/auth/v1/user")
+                .put(payload.toString().toRequestBody(jsonMediaType))
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $token")
+                .header("Content-Type", "application/json")
+                .build()
+            val (status, body) = executeForString(request)
+            if (status !in 200..299) {
+                throw parseSupabaseError(status, body, "Unable to update password.")
+            }
+        }
+    }
+
+    suspend fun uploadAvatar(userId: String, jpegBytes: ByteArray): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureConfigured()
+                val token = requireAccessToken()
+                val safeUserId = sanitizePathSegment(userId)
+                val objectPath = "avatars/$safeUserId/avatar.jpg"
+
+                val uploadReq = Request.Builder()
+                    .url("$rawUrl/storage/v1/object/$MEDIA_BUCKET/$objectPath")
+                    .post(jpegBytes.toRequestBody("image/jpeg".toMediaType()))
+                    .header("apikey", publishableKey)
+                    .header("Authorization", "Bearer $token")
+                    .header("x-upsert", "true")
+                    .header("Content-Type", "image/jpeg")
+                    .build()
+                val (uploadStatus, uploadBody) = executeForString(uploadReq)
+                if (uploadStatus !in 200..299) {
+                    throw parseSupabaseError(uploadStatus, uploadBody, "Avatar upload failed.")
+                }
+
+                // Patch profiles.avatar_url with storage path
+                val patchPayload = JSONObject().apply { put("avatar_url", objectPath) }
+                val patchReq = Request.Builder()
+                    .url("$rawUrl/rest/v1/profiles?id=eq.${urlEncode(userId)}")
+                    .patch(patchPayload.toString().toRequestBody(jsonMediaType))
+                    .header("apikey", publishableKey)
+                    .header("Authorization", "Bearer $token")
+                    .header("Prefer", "return=minimal")
+                    .header("Content-Type", "application/json")
+                    .build()
+                val (patchStatus, patchBody) = executeForString(patchReq)
+                if (patchStatus !in 200..299) {
+                    throw parseSupabaseError(patchStatus, patchBody, "Unable to save profile photo path.")
+                }
+
+                // Invalidate old cached URL and sign a fresh one
+                signedUrlCache.remove(objectPath)
+                val signedUrl = getSignedUrl(objectPath, expiresInSec = 3600)
+
+                // Update in-memory caches and persisted session
+                profileCache[userId]?.let { existing ->
+                    profileCache[userId] = existing.copy(avatarUrl = signedUrl)
+                }
+                currentSession?.let { session ->
+                    if (session.user.id == userId) {
+                        saveSession(
+                            session.copy(user = session.user.copy(avatarUrl = signedUrl))
+                        )
+                    }
+                }
+                signedUrl
+            }
+        }
+
+    suspend fun refreshCurrentUserProfileAvatar(userId: String): String? =
+        withContext(Dispatchers.IO) {
+            val profile = runCatching { fetchProfileById(userId) }.getOrNull() ?: return@withContext null
+            val resolved = resolveAvatarUrl(profile.avatarUrl)
+            currentSession?.let { session ->
+                if (session.user.id == userId && session.user.avatarUrl != resolved) {
+                    saveSession(session.copy(user = session.user.copy(avatarUrl = resolved)))
+                }
+            }
+            resolved
+        }
+
+    private suspend fun resolveAvatarUrl(raw: String?): String? {
+        val clean = raw?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        if (clean.startsWith("https://")) return clean
+        return runCatching { getSignedUrl(clean) }.getOrNull()
+    }
+
+    private suspend fun hydrateProfileAvatars(profiles: List<Profile>): List<Profile> {
+        val paths = profiles.mapNotNull { it.avatarUrl }
+            .filter { it.isNotBlank() && !it.startsWith("https://") }
+            .distinct()
+        if (paths.isEmpty()) return profiles
+        val signedMap = runCatching { getSignedUrls(paths) }.getOrDefault(emptyMap())
+        return profiles.map { p ->
+            val raw = p.avatarUrl
+            val resolved = if (raw != null && !raw.startsWith("https://")) {
+                signedMap[raw] ?: p.avatarUrl
+            } else raw
+            p.copy(avatarUrl = resolved).also { profileCache[it.id] = it }
+        }
     }
 
     suspend fun ensureValidSession(): AuthSession? = withContext(Dispatchers.IO) {
@@ -375,10 +487,9 @@ class SupabaseClient(
             }
             val arr = JSONArray(body)
             val normalizedQuery = query.trim().removePrefix("@").lowercase()
-            buildList {
+            val rawList = buildList {
                 for (i in 0 until arr.length()) {
                     val p = parseProfile(arr.getJSONObject(i))
-                    profileCache[p.id] = p
                     if (excludeUserId != null && p.id == excludeUserId) continue
                     if (normalizedQuery.isNotEmpty()) {
                         val matches = p.displayName.lowercase().contains(normalizedQuery) ||
@@ -388,6 +499,7 @@ class SupabaseClient(
                     add(p)
                 }
             }
+            hydrateProfileAvatars(rawList)
         }
 
     // -------------------------------------------------------------------------
@@ -470,10 +582,30 @@ class SupabaseClient(
                 }
             }
 
-            // 5. Hydrate missing profiles in one call
+            // 5. Hydrate missing profiles & batch-sign avatar paths in one pass (cached to prevent flicker)
             val missingIds = neededProfileIds.filter { !profileCache.containsKey(it) }
             if (missingIds.isNotEmpty()) {
                 fetchProfilesByIds(missingIds)
+            }
+            val avatarPathsToSign = buildList {
+                neededProfileIds.forEach { uid ->
+                    val raw = profileCache[uid]?.avatarUrl
+                    if (!raw.isNullOrBlank() && !raw.startsWith("https://")) add(raw)
+                }
+                for (i in 0 until chatsArr.length()) {
+                    val rawChatAvatar = chatsArr.getJSONObject(i).optNullableString("avatar_url")
+                    if (!rawChatAvatar.isNullOrBlank() && !rawChatAvatar.startsWith("https://")) add(rawChatAvatar)
+                }
+            }.distinct()
+            val signedAvatars = if (avatarPathsToSign.isNotEmpty()) {
+                runCatching { getSignedUrls(avatarPathsToSign) }.getOrDefault(emptyMap())
+            } else emptyMap()
+            signedAvatars.forEach { (path, signedUrl) ->
+                profileCache.entries.forEach { entry ->
+                    if (entry.value.avatarUrl == path) {
+                        profileCache[entry.key] = entry.value.copy(avatarUrl = signedUrl)
+                    }
+                }
             }
 
             // 6. Assemble sorted summaries
@@ -484,7 +616,12 @@ class SupabaseClient(
                     if (chatId.isBlank()) continue
                     val isGroup = chatObj.optBoolean("is_group", false)
                     val name = chatObj.optNullableString("name")
-                    val avatarUrl = chatObj.optNullableString("avatar_url")
+                    val rawAvatarUrl = chatObj.optNullableString("avatar_url")
+                    val avatarUrl = when {
+                        rawAvatarUrl.isNullOrBlank() -> null
+                        rawAvatarUrl.startsWith("https://") -> rawAvatarUrl
+                        else -> signedAvatars[rawAvatarUrl]
+                    }
                     val createdAt = chatObj.optString("created_at")
 
                     val rawMembers = allMembersByChat[chatId].orEmpty()
@@ -1391,8 +1528,8 @@ class SupabaseClient(
 
     private fun validateObjectPath(path: String): String {
         val parts = path.trim().trimStart('/').split("/")
-        require(parts.size == 2) { "Invalid media path format." }
-        return "${sanitizePathSegment(parts[0])}/${sanitizePathSegment(parts[1])}"
+        require(parts.size in 2..3) { "Invalid media path format." }
+        return parts.joinToString("/") { sanitizePathSegment(it) }
     }
 
     private fun JSONObject.optNullableString(key: String): String? {

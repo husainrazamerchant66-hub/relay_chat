@@ -114,14 +114,7 @@ fun UserAvatar(
             .background(bgColor),
         contentAlignment = Alignment.Center
     ) {
-        if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("https://")) {
-            AsyncImage(
-                model = imageUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else if (isGroup) {
+        if (isGroup && (imageUrl.isNullOrBlank() || !imageUrl.startsWith("https://"))) {
             Icon(
                 imageVector = Icons.Filled.Group,
                 contentDescription = null,
@@ -134,6 +127,23 @@ fun UserAvatar(
                 style = if (size >= 44.dp) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelMedium,
                 color = Color.White,
                 fontWeight = FontWeight.Bold
+            )
+        }
+        if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("https://")) {
+            val context = LocalContext.current
+            val request = remember(imageUrl) {
+                ImageRequest.Builder(context)
+                    .data(imageUrl)
+                    .crossfade(true)
+                    .memoryCacheKey(imageUrl)
+                    .diskCacheKey(imageUrl)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
         }
     }

@@ -93,7 +93,11 @@ fun IncomingCallScreen(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (micGranted && (!isVideo || camGranted)) {
             permissionError = null
-            onAccept()
+            try {
+                onAccept()
+            } catch (t: Throwable) {
+                permissionError = "${t::class.java.simpleName}: ${t.message ?: "Unable to accept call."}"
+            }
         } else {
             permissionError = context.getString(R.string.call_permissions_required)
         }
@@ -108,11 +112,19 @@ fun IncomingCallScreen(
         ) == PackageManager.PERMISSION_GRANTED
 
         if (micGranted && (!isVideo || camGranted)) {
-            onAccept()
+            permissionError = null
+            try {
+                onAccept()
+            } catch (t: Throwable) {
+                permissionError = "${t::class.java.simpleName}: ${t.message ?: "Unable to accept call."}"
+            }
         } else {
-            permissionsLauncher.launch(
+            val needed = if (isVideo) {
                 arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-            )
+            } else {
+                arrayOf(Manifest.permission.RECORD_AUDIO)
+            }
+            permissionsLauncher.launch(needed)
         }
     }
 

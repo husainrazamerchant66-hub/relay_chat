@@ -23,6 +23,7 @@ import com.example.data.RealtimeEvent
 import com.example.data.SecureSessionStore
 import com.example.data.SupabaseClient
 import com.example.data.VoiceNotePlayer
+import com.example.data.compressAvatarImage
 import com.example.data.isVideoUri
 import com.example.data.nowIsoUtc
 import com.example.data.readMediaFromUri
@@ -65,7 +66,11 @@ data class ChatUiState(
     val showNewChatSheet: Boolean = false,
     val audioPlayback: AudioPlaybackState = AudioPlaybackState(),
     val incomingCall: CallRecord? = null,
-    val isStartingCall: Boolean = false
+    val isStartingCall: Boolean = false,
+    val isUploadingAvatar: Boolean = false,
+    val isUpdatingPassword: Boolean = false,
+    val passwordSuccessMessage: String? = null,
+    val passwordErrorMessage: String? = null
 ) {
     val activeChat: ChatSummary?
         get() {
@@ -142,9 +147,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(session = valid) }
             if (valid != null) {
                 refreshChats(showSpinner = true)
+                refreshCurrentUserAvatar(valid.user.id)
                 startRealtimeSync()
                 syncFcmToken()
                 consumePendingNotificationChat()
+            }
+        }
+    }
+
+    private fun refreshCurrentUserAvatar(userId: String) {
+        viewModelScope.launch {
+            val resolvedUrl = supabase.refreshCurrentUserProfileAvatar(userId)
+            _uiState.update { state ->
+                val session = state.session ?: return@update state
+                if (session.user.id != userId || session.user.avatarUrl == resolvedUrl) state
+                else state.copy(session = session.copy(user = session.user.copy(avatarUrl = resolvedUrl)))
             }
         }
     }
@@ -246,6 +263,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reportCallError(error: Throwable) {
+        val details = "${error::class.java.simpleName}: ${error.message ?: "Unable to open call screen."}"
+        _uiState.update { it.copy(isStartingCall = false, errorBanner = details) }
+    }
+
     fun startCall(
         chat: ChatSummary,
         callType: CallType,
@@ -255,6 +277,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (!ZegoConfig.isConfigured) {
             _uiState.update {
                 it.copy(errorBanner = "Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild.")
+            }
+            return
+        }
+        val sanitizedCallId = ZegoConfig.sanitizeId(chat.id)
+        val sanitizedUserId = ZegoConfig.sanitizeId(user.id)
+        if (sanitizedCallId.isEmpty() || sanitizedUserId.isEmpty()) {
+            _uiState.update {
+                it.copy(errorBanner = "Invalid chat or profile ID for calling.")
             }
             return
         }
@@ -275,21 +305,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             dismissedCallIds.add(createdCall.id)
             _uiState.update { it.copy(isStartingCall = false) }
-            val intent = ZegoCallActivity.createIntent(
-                context = getApplication(),
-                callRecordId = createdCall.id,
-                chatId = chat.id,
-                userId = user.id,
-                userName = user.displayName.ifBlank { user.safeHandle },
-                callType = callType,
-                isGroup = chat.isGroup,
-                isCaller = true
-            )
-            onLaunchIntent(intent)
+            try {
+                val intent = ZegoCallActivity.createIntent(
+                    context = getApplication(),
+                    callRecordId = createdCall.id,
+                    chatId = sanitizedCallId,
+                    userId = sanitizedUserId,
+                    userName = user.displayName.trim().ifBlank { user.safeHandle.ifBlank { "Relay User" } },
+                    callType = callType,
+                    isGroup = chat.isGroup,
+                    isCaller = true
+                )
+                onLaunchIntent(intent)
+            } catch (t: Throwable) {
+                reportCallError(t)
+            }
         }
     }
 
-    fun acceptIncomingCall(call: CallRecord, onLaunchIntent: (Intent) -> Unit) {
+    fun acceptIncomingCall(call: CallRecord, onLaunchIntent: (Intent) -> Boolean) {
         val user = _uiState.value.session?.user ?: return
         dismissedCallIds.add(call.id)
         _uiState.update { it.copy(incomingCall = null) }
@@ -300,21 +334,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-
-        viewModelScope.launch {
-            runCatching { supabase.updateCallStatus(call.id, "accepted") }
+        val sanitizedCallId = ZegoConfig.sanitizeId(call.chatId)
+        val sanitizedUserId = ZegoConfig.sanitizeId(user.id)
+        if (sanitizedCallId.isEmpty() || sanitizedUserId.isEmpty()) {
+            _uiState.update {
+                it.copy(errorBanner = "Invalid chat or profile ID for calling.")
+            }
+            return
         }
-        val intent = ZegoCallActivity.createIntent(
-            context = getApplication(),
-            callRecordId = call.id,
-            chatId = call.chatId,
-            userId = user.id,
-            userName = user.displayName.ifBlank { user.safeHandle },
-            callType = call.callType,
-            isGroup = call.isGroup,
-            isCaller = false
-        )
-        onLaunchIntent(intent)
+
+        try {
+            val intent = ZegoCallActivity.createIntent(
+                context = getApplication(),
+                callRecordId = call.id,
+                chatId = sanitizedCallId,
+                userId = sanitizedUserId,
+                userName = user.displayName.trim().ifBlank { user.safeHandle.ifBlank { "Relay User" } },
+                callType = call.callType,
+                isGroup = call.isGroup,
+                isCaller = false
+            )
+            if (onLaunchIntent(intent)) {
+                viewModelScope.launch {
+                    runCatching { supabase.updateCallStatus(call.id, "accepted") }
+                }
+            }
+        } catch (t: Throwable) {
+            reportCallError(t)
+        }
     }
 
     fun declineIncomingCall(call: CallRecord) {
@@ -356,7 +403,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // Auth Actions (Username + Password)
     // -------------------------------------------------------------------------
 
-    fun signIn(username: String, password: String) {
+    fun signIn(
+        username: String,
+        password: String,
+        onSuccess: (String, String) -> Unit = { _, _ -> }
+    ) {
         val cleanUsername = SupabaseClient.normalizeUsername(username)
         when {
             cleanUsername.length < 3 -> {
@@ -382,6 +433,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         currentScreen = AppScreen.ChatList
                     )
                 }
+                onSuccess(cleanUsername, password)
                 refreshChats(showSpinner = true)
                 startRealtimeSync()
                 syncFcmToken()
@@ -397,7 +449,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signUp(displayName: String, username: String, password: String) {
+    fun signUp(
+        displayName: String,
+        username: String,
+        password: String,
+        onSuccess: (String, String) -> Unit = { _, _ -> }
+    ) {
         val cleanName = displayName.trim()
         val cleanUsername = SupabaseClient.normalizeUsername(username)
         when {
@@ -437,6 +494,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             currentScreen = AppScreen.ChatList
                         )
                     }
+                    onSuccess(cleanUsername, password)
                     refreshChats(showSpinner = true)
                     startRealtimeSync()
                     syncFcmToken()
@@ -524,6 +582,123 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         loadDirectoryProfiles()
     }
 
+    fun openProfile() {
+        val userId = _uiState.value.session?.user?.id
+        NotificationHelper.activeChatId = null
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.Profile,
+                errorBanner = null,
+                infoBanner = null,
+                passwordSuccessMessage = null,
+                passwordErrorMessage = null
+            )
+        }
+        if (userId != null) {
+            refreshCurrentUserAvatar(userId)
+        }
+    }
+
+    fun uploadProfileAvatar(uri: Uri, cleanupFile: File? = null) {
+        val userId = _uiState.value.session?.user?.id ?: run {
+            cleanupFile?.delete()
+            return
+        }
+        if (_uiState.value.isUploadingAvatar) {
+            cleanupFile?.delete()
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingAvatar = true, errorBanner = null, infoBanner = null) }
+            try {
+                val jpegBytes = compressAvatarImage(getApplication(), uri).getOrThrow()
+                val signedUrl = supabase.uploadAvatar(userId, jpegBytes).getOrThrow()
+                _uiState.update { state ->
+                    val updatedSession = state.session?.let { s ->
+                        if (s.user.id == userId) {
+                            s.copy(user = s.user.copy(avatarUrl = signedUrl))
+                        } else s
+                    }
+                    state.copy(
+                        session = updatedSession,
+                        isUploadingAvatar = false,
+                        infoBanner = "Profile photo updated."
+                    )
+                }
+                refreshChats(showSpinner = false)
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isUploadingAvatar = false,
+                        errorBanner = err.message ?: "Unable to upload profile photo."
+                    )
+                }
+            } finally {
+                cleanupFile?.delete()
+            }
+        }
+    }
+
+    fun updatePassword(
+        newPassword: String,
+        confirmPassword: String,
+        onUpdated: () -> Unit = {}
+    ) {
+        when {
+            newPassword.length < 6 -> {
+                _uiState.update {
+                    it.copy(
+                        passwordErrorMessage = "Password must be at least 6 characters.",
+                        passwordSuccessMessage = null
+                    )
+                }
+                return
+            }
+            newPassword != confirmPassword -> {
+                _uiState.update {
+                    it.copy(
+                        passwordErrorMessage = "Passwords do not match.",
+                        passwordSuccessMessage = null
+                    )
+                }
+                return
+            }
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isUpdatingPassword = true,
+                    passwordErrorMessage = null,
+                    passwordSuccessMessage = null
+                )
+            }
+            supabase.updatePassword(newPassword)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingPassword = false,
+                            passwordSuccessMessage = "Password updated successfully.",
+                            passwordErrorMessage = null
+                        )
+                    }
+                    onUpdated()
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingPassword = false,
+                            passwordErrorMessage = err.message ?: "Unable to update password.",
+                            passwordSuccessMessage = null
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearPasswordMessages() {
+        _uiState.update { it.copy(passwordSuccessMessage = null, passwordErrorMessage = null) }
+    }
+
     fun navigateBack() {
         when (val current = _uiState.value.currentScreen) {
             is AppScreen.GroupInfo -> {
@@ -534,6 +709,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 NotificationHelper.activeChatId = null
                 voicePlayer.release()
                 _uiState.update { it.copy(currentScreen = AppScreen.ChatList) }
+                refreshChats(showSpinner = false)
+            }
+            is AppScreen.Profile -> {
+                _uiState.update {
+                    it.copy(
+                        currentScreen = AppScreen.ChatList,
+                        passwordSuccessMessage = null,
+                        passwordErrorMessage = null
+                    )
+                }
                 refreshChats(showSpinner = false)
             }
             is AppScreen.ChatList -> Unit

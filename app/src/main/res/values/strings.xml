@@ -79,4 +79,19 @@
     <string name="action_decline">Decline</string>
     <string name="call_permissions_required">Microphone and camera permissions are needed to start calls.</string>
     <string name="zego_config_missing">Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild the app.</string>
+    <string name="profile_title">Profile</string>
+    <string name="profile_photo_hint">Tap your photo to change it</string>
+    <string name="profile_photo_updated">Profile photo updated.</string>
+    <string name="profile_choose_gallery">Choose from gallery</string>
+    <string name="profile_take_photo">Take a photo</string>
+    <string name="cd_change_avatar">Change profile photo</string>
+    <string name="change_password_title">Change Password</string>
+    <string name="change_password_subtitle">Updates your password immediately for your @username account.</string>
+    <string name="label_new_password">New Password</string>
+    <string name="label_confirm_password">Confirm Password</string>
+    <string name="action_update_password">Update Password</string>
+    <string name="password_updated_success">Password updated successfully.</string>
+    <string name="password_mismatch_error">Passwords do not match.</string>
+    <string name="password_too_short_error">Password must be at least 6 characters.</string>
+    <string name="action_autofill_password">Autofill saved password</string>
 </resources>

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,6 +26,7 @@ import com.example.ui.screens.ChatListScreen
 import com.example.ui.screens.GroupInfoScreen
 import com.example.ui.screens.IncomingCallScreen
 import com.example.ui.screens.NewChatSheet
+import com.example.ui.screens.ProfileScreen
 import com.example.ui.theme.RelayTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -95,7 +97,7 @@ class MainActivity : ComponentActivity() {
                                 onRefresh = { viewModel.refreshChats(showSpinner = true) },
                                 onChatClick = viewModel::openChat,
                                 onNewChatClick = viewModel::openNewChatSheet,
-                                onSignOut = viewModel::signOut,
+                                onOpenProfile = viewModel::openProfile,
                                 onDismissError = viewModel::clearBanners
                             )
                         }
@@ -125,7 +127,16 @@ class MainActivity : ComponentActivity() {
                                     onSeekVoice = viewModel::seekVoicePlayback,
                                     onStartCall = { callType ->
                                         viewModel.startCall(chat, callType) { callIntent ->
-                                            startActivity(callIntent)
+                                            try {
+                                                startActivity(callIntent)
+                                            } catch (t: Throwable) {
+                                                viewModel.reportCallError(t)
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "${t::class.java.simpleName}: ${t.message}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
                                         }
                                     },
                                     onDismissError = viewModel::clearBanners
@@ -143,7 +154,7 @@ class MainActivity : ComponentActivity() {
                                     onRefresh = { viewModel.refreshChats(showSpinner = true) },
                                     onChatClick = viewModel::openChat,
                                     onNewChatClick = viewModel::openNewChatSheet,
-                                    onSignOut = viewModel::signOut,
+                                    onOpenProfile = viewModel::openProfile,
                                     onDismissError = viewModel::clearBanners
                                 )
                             }
@@ -170,6 +181,24 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+
+                        AppScreen.Profile -> {
+                            ProfileScreen(
+                                currentUser = session.user,
+                                isUploadingAvatar = state.isUploadingAvatar,
+                                isUpdatingPassword = state.isUpdatingPassword,
+                                infoBanner = state.infoBanner,
+                                errorBanner = state.errorBanner,
+                                passwordSuccessMessage = state.passwordSuccessMessage,
+                                passwordErrorMessage = state.passwordErrorMessage,
+                                onBack = viewModel::navigateBack,
+                                onUploadAvatar = viewModel::uploadProfileAvatar,
+                                onUpdatePassword = viewModel::updatePassword,
+                                onSignOut = viewModel::signOut,
+                                onDismissBanners = viewModel::clearBanners,
+                                onClearPasswordMessages = viewModel::clearPasswordMessages
+                            )
+                        }
                     }
 
                     if (state.showNewChatSheet) {
@@ -188,7 +217,18 @@ class MainActivity : ComponentActivity() {
                             call = ringingCall,
                             onAccept = {
                                 viewModel.acceptIncomingCall(ringingCall) { callIntent ->
-                                    startActivity(callIntent)
+                                    try {
+                                        startActivity(callIntent)
+                                        true
+                                    } catch (t: Throwable) {
+                                        viewModel.reportCallError(t)
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "${t::class.java.simpleName}: ${t.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        false
+                                    }
                                 }
                             },
                             onDecline = { viewModel.declineIncomingCall(ringingCall) }

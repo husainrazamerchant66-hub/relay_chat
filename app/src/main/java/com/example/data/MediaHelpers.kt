@@ -142,7 +142,26 @@ suspend fun readMediaFromUri(
     }
 }
 
-private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
+suspend fun compressAvatarImage(context: Context, uri: Uri): Result<ByteArray> =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            compressImageForUpload(
+                context = context,
+                uri = uri,
+                maxDimensionPx = 512,
+                initialQuality = 80,
+                targetBytes = null
+            )
+        }
+    }
+
+private fun compressImageForUpload(
+    context: Context,
+    uri: Uri,
+    maxDimensionPx: Int = MAX_IMAGE_DIMENSION_PX,
+    initialQuality: Int = INITIAL_JPEG_QUALITY,
+    targetBytes: Int? = TARGET_IMAGE_BYTES
+): ByteArray {
     val resolver = context.contentResolver
 
     // 1. Read EXIF orientation
@@ -167,7 +186,7 @@ private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
 
     var sampleSize = 1
     var halfLongest = max(bounds.outWidth, bounds.outHeight) / 2
-    while (halfLongest / sampleSize >= MAX_IMAGE_DIMENSION_PX) {
+    while (halfLongest / sampleSize >= maxDimensionPx) {
         sampleSize *= 2
     }
 
@@ -179,7 +198,7 @@ private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
         BitmapFactory.decodeStream(stream, null, decodeOpts)
     } ?: error("Unable to decode selected image.")
 
-    // 3. Apply EXIF rotation/flip + scale longest side to at most 1280px
+    // 3. Apply EXIF rotation/flip + scale longest side to at most maxDimensionPx
     val matrix = Matrix()
     when (exifOrientation) {
         ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -205,8 +224,8 @@ private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
     bitmap = rotated
 
     val longest = max(bitmap.width, bitmap.height)
-    if (longest > MAX_IMAGE_DIMENSION_PX) {
-        val scale = MAX_IMAGE_DIMENSION_PX.toFloat() / longest.toFloat()
+    if (longest > maxDimensionPx) {
+        val scale = maxDimensionPx.toFloat() / longest.toFloat()
         val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
         val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
@@ -214,14 +233,16 @@ private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
         bitmap = scaled
     }
 
-    // 4. Compress to JPEG at 75% quality (step down gently only if still > ~350 KB)
+    // 4. Compress to JPEG
     val out = ByteArrayOutputStream()
-    var quality = INITIAL_JPEG_QUALITY
+    var quality = initialQuality
     bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-    while (out.size() > TARGET_IMAGE_BYTES && quality > 50) {
-        quality = (quality - 10).coerceAtLeast(50)
-        out.reset()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+    if (targetBytes != null) {
+        while (out.size() > targetBytes && quality > 50) {
+            quality = (quality - 10).coerceAtLeast(50)
+            out.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        }
     }
     bitmap.recycle()
     return out.toByteArray()

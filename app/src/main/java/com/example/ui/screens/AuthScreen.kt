@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Visibility
@@ -41,19 +43,28 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalAutofillManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -63,7 +74,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.CredentialHelper
 import com.example.data.SupabaseClient
+import kotlinx.coroutines.launch
 
 @Composable
 fun AuthScreen(
@@ -71,15 +84,57 @@ fun AuthScreen(
     isBusy: Boolean,
     errorMessage: String?,
     infoMessage: String?,
-    onSignIn: (username: String, password: String) -> Unit,
-    onSignUp: (displayName: String, username: String, password: String) -> Unit,
+    onSignIn: (username: String, password: String, onSuccess: (String, String) -> Unit) -> Unit,
+    onSignUp: (displayName: String, username: String, password: String, onSuccess: (String, String) -> Unit) -> Unit,
     onClearMessages: () -> Unit
 ) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val scope = rememberCoroutineScope()
+    val autofillManager = LocalAutofillManager.current
+
     var isSignUp by remember { mutableStateOf(false) }
     var displayName by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
+    var attemptedAutoGet by rememberSaveable { mutableStateOf(false) }
+    var autofilledUsername by remember { mutableStateOf<String?>(null) }
+    var autofilledPassword by remember { mutableStateOf<String?>(null) }
+
+    fun triggerAutofillPrompt() {
+        if (activity == null) return
+        scope.launch {
+            val saved = CredentialHelper.getSavedPassword(activity)
+            if (saved != null) {
+                username = SupabaseClient.normalizeUsername(saved.first)
+                password = saved.second
+                autofilledUsername = username
+                autofilledPassword = saved.second
+            }
+        }
+    }
+
+    LaunchedEffect(isSignUp, activity) {
+        if (!isSignUp && activity != null && !attemptedAutoGet && username.isBlank() && password.isBlank()) {
+            attemptedAutoGet = true
+            triggerAutofillPrompt()
+        }
+    }
+
+    fun submitAuth() {
+        val handleSave: (String, String) -> Unit = { savedUser, savedPass ->
+            autofillManager?.commit()
+            val alreadySaved = savedUser == autofilledUsername && savedPass == autofilledPassword
+            if (activity != null && !alreadySaved) {
+                scope.launch {
+                    CredentialHelper.savePassword(activity, savedUser, savedPass)
+                }
+            }
+        }
+        if (isSignUp) onSignUp(displayName, username, password, handleSave)
+        else onSignIn(username, password, handleSave)
+    }
 
     val previewPainter = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_auth_hero)
@@ -238,7 +293,10 @@ fun AuthScreen(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("username_input")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentType = ContentType.Username }
+                            .testTag("username_input")
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -263,14 +321,36 @@ fun AuthScreen(
                             imeAction = ImeAction.Done
                         ),
                         keyboardActions = KeyboardActions(
-                            onDone = {
-                                if (isSignUp) onSignUp(displayName, username, password)
-                                else onSignIn(username, password)
-                            }
+                            onDone = { submitAuth() }
                         ),
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("password_input")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                contentType = if (isSignUp) ContentType.NewPassword else ContentType.Password
+                            }
+                            .testTag("password_input")
                     )
+
+                    AnimatedVisibility(visible = !isSignUp && activity != null) {
+                        TextButton(
+                            onClick = ::triggerAutofillPrompt,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .testTag("autofill_password_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Key,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.action_autofill_password),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
 
                     AnimatedVisibility(visible = !errorMessage.isNullOrBlank()) {
                         Surface(
@@ -305,10 +385,7 @@ fun AuthScreen(
                     Spacer(modifier = Modifier.height(18.dp))
 
                     Button(
-                        onClick = {
-                            if (isSignUp) onSignUp(displayName, username, password)
-                            else onSignIn(username, password)
-                        },
+                        onClick = ::submitAuth,
                         enabled = !isBusy,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier

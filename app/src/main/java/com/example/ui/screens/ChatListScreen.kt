@@ -22,7 +22,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LocationOn
@@ -31,7 +30,6 @@ import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -45,7 +43,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -90,11 +87,10 @@ fun ChatListScreen(
     onRefresh: () -> Unit,
     onChatClick: (String) -> Unit,
     onNewChatClick: () -> Unit,
-    onSignOut: () -> Unit,
+    onOpenProfile: () -> Unit,
     onDismissError: () -> Unit
 ) {
     var searchOpen by remember { mutableStateOf(false) }
-    var showAccountDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -136,12 +132,13 @@ fun ChatListScreen(
                         )
                     }
                     IconButton(
-                        onClick = { showAccountDialog = true },
+                        onClick = onOpenProfile,
                         modifier = Modifier.testTag("account_button")
                     ) {
                         UserAvatar(
-                            initials = currentUser.displayName.take(2).ifBlank { "ME" },
+                            initials = currentUser.initials,
                             seedKey = currentUser.id,
+                            imageUrl = currentUser.avatarUrl,
                             size = 32.dp
                         )
                     }
@@ -288,56 +285,6 @@ fun ChatListScreen(
                 }
             }
         }
-    }
-
-    if (showAccountDialog) {
-        AlertDialog(
-            onDismissRequest = { showAccountDialog = false },
-            icon = {
-                UserAvatar(
-                    initials = currentUser.displayName.take(2).ifBlank { "ME" },
-                    seedKey = currentUser.id,
-                    size = 56.dp
-                )
-            },
-            title = { Text(currentUser.displayName, textAlign = TextAlign.Center) },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (currentUser.username.isNotBlank()) {
-                        Text(
-                            text = currentUser.safeHandle,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showAccountDialog = false
-                        onSignOut()
-                    },
-                    modifier = Modifier.testTag("sign_out_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_sign_out))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAccountDialog = false }) {
-                    Text("Close")
-                }
-            }
-        )
     }
 }
 

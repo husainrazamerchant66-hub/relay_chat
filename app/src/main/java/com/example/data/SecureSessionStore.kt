@@ -26,6 +26,9 @@ class SecureSessionStore(context: Context) {
             put("user_id", session.user.id)
             put("display_name", session.user.displayName)
             put("username", session.user.username)
+            if (!session.user.avatarUrl.isNullOrBlank()) {
+                put("avatar_url", session.user.avatarUrl)
+            }
         }.toString()
 
         val encrypted = encrypt(json) ?: return
@@ -48,7 +51,8 @@ class SecureSessionStore(context: Context) {
                 user = AuthUser(
                     id = userId,
                     displayName = obj.optString("display_name"),
-                    username = obj.optString("username")
+                    username = obj.optString("username"),
+                    avatarUrl = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
                 )
             )
         }.getOrNull()

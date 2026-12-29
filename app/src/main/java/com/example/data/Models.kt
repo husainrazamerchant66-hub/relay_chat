@@ -6,10 +6,22 @@ import androidx.compose.runtime.Immutable
 data class AuthUser(
     val id: String,
     val displayName: String,
-    val username: String
+    val username: String,
+    val avatarUrl: String? = null
 ) {
     val safeHandle: String
         get() = if (username.startsWith("@")) username else "@$username"
+
+    val initials: String
+        get() {
+            val parts = displayName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            return when {
+                parts.size >= 2 -> "${parts[0].first()}${parts[1].first()}".uppercase()
+                parts.size == 1 -> parts[0].take(2).uppercase()
+                username.isNotEmpty() -> username.take(2).uppercase()
+                else -> "ME"
+            }
+        }
 }
 
 @Immutable
@@ -206,6 +218,7 @@ enum class ChatFilter(val label: String) {
 
 sealed interface AppScreen {
     data object ChatList : AppScreen
+    data object Profile : AppScreen
     data class Conversation(val chatId: String) : AppScreen
     data class GroupInfo(val chatId: String) : AppScreen
 }
