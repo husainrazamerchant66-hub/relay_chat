@@ -37,6 +37,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
           SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          ZEGO_APP_ID: ${{ secrets.ZEGO_APP_ID }}
+          ZEGO_APP_SIGN: ${{ secrets.ZEGO_APP_SIGN }}
         run: |
           cat <<EOF >> local.properties
           VITE_SUPABASE_URL=${VITE_SUPABASE_URL}
@@ -44,6 +46,8 @@ jobs:
           SUPABASE_URL=${SUPABASE_URL}
           SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY}
           SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+          ZEGO_APP_ID=${ZEGO_APP_ID}
+          ZEGO_APP_SIGN=${ZEGO_APP_SIGN}
           EOF
           cp local.properties .env
           ./gradlew assembleDebug
