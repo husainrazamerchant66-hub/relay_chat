@@ -1,7 +1,11 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -42,11 +46,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Videocam
@@ -54,7 +61,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -94,11 +100,13 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.AudioPlaybackState
+import com.example.data.CallType
 import com.example.data.ChatMessage
 import com.example.data.ChatSummary
 import com.example.data.LocationPin
 import com.example.data.MessageType
 import com.example.data.VoiceNoteRecorder
+import com.example.data.createCameraCaptureUri
 import com.example.data.fetchCurrentDeviceLocation
 import com.example.data.formatDateSeparator
 import com.example.data.formatDuration
@@ -118,6 +126,20 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
+private enum class CameraCaptureMode { PHOTO, VIDEO }
+
+private class CaptureVideoWithLimits(
+    private val maxDurationSeconds: Int = 30,
+    private val videoQuality: Int = 0
+) : ActivityResultContracts.CaptureVideo() {
+    override fun createIntent(context: Context, input: Uri): Intent {
+        return super.createIntent(context, input).apply {
+            putExtra(MediaStore.EXTRA_VIDEO_QUALITY, videoQuality)
+            putExtra(MediaStore.EXTRA_DURATION_LIMIT, maxDurationSeconds)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatConversationScreen(
@@ -132,11 +154,13 @@ fun ChatConversationScreen(
     onBack: () -> Unit,
     onOpenInfo: () -> Unit,
     onSendText: (String) -> Unit,
-    onSendMediaUri: (android.net.Uri) -> Unit,
+    onSendMediaUri: (uri: Uri, forceVideo: Boolean?, cleanupFile: File?) -> Unit,
+    onCancelUpload: (String) -> Unit,
     onSendVoiceNote: (File, Long) -> Unit,
     onSendLocationPin: (LocationPin) -> Unit,
     onToggleVoicePlay: (ChatMessage) -> Unit,
     onSeekVoice: (String, Float) -> Unit,
+    onStartCall: (CallType) -> Unit,
     onDismissError: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -149,7 +173,13 @@ fun ChatConversationScreen(
 
     var draft by remember { mutableStateOf("") }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showCameraSheet by remember { mutableStateOf(false) }
     var localHintBanner by remember { mutableStateOf<String?>(null) }
+
+    // Camera capture pending file & URI
+    var pendingCaptureFile by remember { mutableStateOf<File?>(null) }
+    var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraMode by remember { mutableStateOf<CameraCaptureMode?>(null) }
 
     // Media & Map viewers
     var viewingImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
@@ -193,12 +223,120 @@ fun ChatConversationScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onSendMediaUri(uri)
+        if (uri != null) onSendMediaUri(uri, false, null)
     }
     val videoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onSendMediaUri(uri)
+        if (uri != null) onSendMediaUri(uri, true, null)
+    }
+
+    // Camera capture launchers (FileProvider in cacheDir)
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = pendingCaptureFile
+        val uri = pendingCaptureUri
+        pendingCaptureFile = null
+        pendingCaptureUri = null
+        if (success && uri != null && file != null && file.exists() && file.length() > 0L) {
+            onSendMediaUri(uri, false, file)
+        } else {
+            file?.delete()
+        }
+    }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = CaptureVideoWithLimits(maxDurationSeconds = 30, videoQuality = 0)
+    ) { success ->
+        val file = pendingCaptureFile
+        val uri = pendingCaptureUri
+        pendingCaptureFile = null
+        pendingCaptureUri = null
+        if (success && uri != null && file != null && file.exists() && file.length() > 0L) {
+            onSendMediaUri(uri, true, file)
+        } else {
+            file?.delete()
+        }
+    }
+
+    fun launchCamera(mode: CameraCaptureMode) {
+        runCatching {
+            val (file, uri) = createCameraCaptureUri(context, isVideo = mode == CameraCaptureMode.VIDEO)
+            pendingCaptureFile = file
+            pendingCaptureUri = uri
+            when (mode) {
+                CameraCaptureMode.PHOTO -> takePictureLauncher.launch(uri)
+                CameraCaptureMode.VIDEO -> captureVideoLauncher.launch(uri)
+            }
+        }.onFailure { err ->
+            pendingCaptureFile?.delete()
+            pendingCaptureFile = null
+            pendingCaptureUri = null
+            localHintBanner = err.message ?: "Unable to open camera on this device."
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val mode = pendingCameraMode
+        pendingCameraMode = null
+        if (granted && mode != null) {
+            launchCamera(mode)
+        } else if (!granted) {
+            localHintBanner = "Camera permission is needed to take photos or record videos."
+        }
+    }
+
+    fun requestCameraAndLaunch(mode: CameraCaptureMode) {
+        val granted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchCamera(mode)
+        } else {
+            pendingCameraMode = mode
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // Call permissions (RECORD_AUDIO + CAMERA)
+    var pendingCallType by remember { mutableStateOf<CallType?>(null) }
+    val callPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val requested = pendingCallType
+        pendingCallType = null
+        if (requested == null) return@rememberLauncherForActivityResult
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camGranted = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        if (micGranted && (requested == CallType.AUDIO || camGranted)) {
+            onStartCall(requested)
+        } else {
+            localHintBanner = context.getString(R.string.call_permissions_required)
+        }
+    }
+
+    fun requestPermissionsAndStartCall(callType: CallType) {
+        val micGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val camGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (micGranted && camGranted) {
+            onStartCall(callType)
+        } else {
+            pendingCallType = callType
+            callPermissionsLauncher.launch(
+                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            )
+        }
     }
 
     // Audio recording runtime permission
@@ -288,9 +426,9 @@ fun ChatConversationScreen(
                             seedKey = chat.id,
                             imageUrl = chat.avatarUrl ?: chat.otherMember?.avatarUrl,
                             isGroup = chat.isGroup,
-                            size = 40.dp
+                            size = 36.dp
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = chat.displayTitle(),
@@ -315,6 +453,26 @@ fun ChatConversationScreen(
                 },
                 actions = {
                     IconButton(
+                        onClick = { requestPermissionsAndStartCall(CallType.AUDIO) },
+                        modifier = Modifier.testTag("start_audio_call_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Call,
+                            contentDescription = stringResource(R.string.cd_audio_call),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(
+                        onClick = { requestPermissionsAndStartCall(CallType.VIDEO) },
+                        modifier = Modifier.testTag("start_video_call_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Videocam,
+                            contentDescription = stringResource(R.string.cd_video_call),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(
                         onClick = onOpenInfo,
                         modifier = Modifier.testTag("group_info_icon_button")
                     ) {
@@ -336,18 +494,6 @@ fun ChatConversationScreen(
                     .imePadding()
             ) {
                 Column {
-                    AnimatedVisibility(visible = isUploadingMedia) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Text(
-                                text = stringResource(R.string.uploading_media),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -600,7 +746,8 @@ fun ChatConversationScreen(
                                     onOpenVideo = { url -> viewingVideoUrl = url },
                                     onOpenLocation = { pin -> viewingMapPin = pin },
                                     onToggleVoicePlay = { onToggleVoicePlay(message) },
-                                    onSeekVoice = { fraction -> onSeekVoice(message.id, fraction) }
+                                    onSeekVoice = { fraction -> onSeekVoice(message.id, fraction) },
+                                    onCancelUpload = { onCancelUpload(message.id) }
                                 )
                             }
                         }
@@ -618,14 +765,29 @@ fun ChatConversationScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 8.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Text("Share", style = MaterialTheme.typography.titleLarge)
-                Spacer(modifier = Modifier.height(18.dp))
+                Text(
+                    text = "Share",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+                Spacer(modifier = Modifier.height(16.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
+                    AttachmentOptionTile(
+                        icon = Icons.Filled.CameraAlt,
+                        label = stringResource(R.string.attach_camera),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        testTag = "attach_camera_button",
+                        onClick = {
+                            showAttachSheet = false
+                            showCameraSheet = true
+                        }
+                    )
                     AttachmentOptionTile(
                         icon = Icons.Filled.PhotoLibrary,
                         label = stringResource(R.string.attach_photo),
@@ -665,6 +827,102 @@ fun ChatConversationScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(28.dp))
+            }
+        }
+    }
+
+    if (showCameraSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCameraSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.camera_chooser_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            showCameraSheet = false
+                            requestCameraAndLaunch(CameraCaptureMode.PHOTO)
+                        }
+                        .padding(vertical = 12.dp, horizontal = 8.dp)
+                        .testTag("camera_take_photo_button"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PhotoCamera,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = stringResource(R.string.camera_take_photo),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Resized & compressed for fast sending",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            showCameraSheet = false
+                            requestCameraAndLaunch(CameraCaptureMode.VIDEO)
+                        }
+                        .padding(vertical = 12.dp, horizontal = 8.dp)
+                        .testTag("camera_record_video_button"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.secondaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Videocam,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = stringResource(R.string.camera_record_video),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Compact quality · up to 25 MB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
             }
         }
     }
@@ -758,12 +1016,12 @@ private fun AttachmentOptionTile(
         modifier = Modifier
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
-            .padding(12.dp)
+            .padding(horizontal = 8.dp, vertical = 10.dp)
             .testTag(testTag)
     ) {
         Box(
             modifier = Modifier
-                .size(60.dp)
+                .size(56.dp)
                 .clip(CircleShape)
                 .background(containerColor),
             contentAlignment = Alignment.Center
@@ -772,14 +1030,16 @@ private fun AttachmentOptionTile(
                 imageVector = icon,
                 contentDescription = label,
                 tint = contentColor,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurface
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -815,7 +1075,8 @@ private fun MessageBubble(
     onOpenVideo: (String) -> Unit,
     onOpenLocation: (LocationPin) -> Unit,
     onToggleVoicePlay: () -> Unit,
-    onSeekVoice: (Float) -> Unit
+    onSeekVoice: (Float) -> Unit,
+    onCancelUpload: () -> Unit
 ) {
     val relayColors = LocalRelayColors.current
     val bubbleColor = if (isMine) relayColors.outgoingBubble else relayColors.incomingBubble
@@ -855,20 +1116,36 @@ private fun MessageBubble(
 
                 when (message.messageType) {
                     MessageType.IMAGE -> {
-                        val url = message.signedMediaUrl
-                        if (!url.isNullOrBlank()) {
-                            AsyncImage(
-                                model = url,
-                                contentDescription = message.content.ifBlank { "Shared photo" },
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(4f / 3f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onOpenImage(url, message.content) }
-                            )
-                        } else {
-                            MediaPlaceholderBox(icon = Icons.Filled.PhotoLibrary, label = "Loading photo…")
+                        val displayModel = message.localPreviewUri?.takeIf { message.isPending }
+                            ?: message.signedMediaUrl
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(4f / 3f)
+                                .clip(RoundedCornerShape(12.dp))
+                        ) {
+                            if (!displayModel.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = displayModel,
+                                    contentDescription = message.content.ifBlank { "Shared photo" },
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable(enabled = !message.isPending && !message.signedMediaUrl.isNullOrBlank()) {
+                                            message.signedMediaUrl?.let { onOpenImage(it, message.content) }
+                                        }
+                                )
+                            } else {
+                                MediaPlaceholderBox(icon = Icons.Filled.PhotoLibrary, label = "Loading photo…")
+                            }
+
+                            if (message.isPending) {
+                                UploadProgressOverlay(
+                                    progress = message.uploadProgress,
+                                    isCompressing = message.isCompressing,
+                                    onCancel = onCancelUpload
+                                )
+                            }
                         }
                         if (message.content.isNotBlank() && message.content != "Photo") {
                             Spacer(modifier = Modifier.height(6.dp))
@@ -888,46 +1165,94 @@ private fun MessageBubble(
                                 .aspectRatio(16f / 10f)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
-                                .clickable(enabled = !url.isNullOrBlank()) {
+                                .clickable(enabled = !message.isPending && !url.isNullOrBlank()) {
                                     url?.let(onOpenVideo)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.92f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.PlayArrow,
-                                        contentDescription = stringResource(R.string.cd_play),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(30.dp)
+                            if (message.isPending) {
+                                UploadProgressOverlay(
+                                    progress = message.uploadProgress,
+                                    isCompressing = message.isCompressing,
+                                    onCancel = onCancelUpload
+                                )
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.92f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PlayArrow,
+                                            contentDescription = stringResource(R.string.cd_play),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (url.isNullOrBlank()) "Loading video…" else "Tap to play video",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = if (url.isNullOrBlank()) "Loading video…" else "Tap to play video",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White
-                                )
                             }
                         }
                     }
 
                     MessageType.AUDIO -> {
-                        VoiceNoteBubbleContent(
-                            messageId = message.id,
-                            durationMs = message.durationMs,
-                            signedUrl = message.signedMediaUrl,
-                            playbackState = audioPlayback,
-                            tintColor = MaterialTheme.colorScheme.primary,
-                            onTogglePlay = onToggleVoicePlay,
-                            onSeek = onSeekVoice
-                        )
+                        if (message.isPending) {
+                            val pct = ((message.uploadProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                            Row(
+                                modifier = Modifier.width(228.dp).padding(horizontal = 4.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(
+                                        progress = { (message.uploadProgress ?: 0f).coerceIn(0f, 1f) },
+                                        trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                        modifier = Modifier.size(46.dp),
+                                        strokeWidth = 3.dp
+                                    )
+                                    IconButton(
+                                        onClick = onCancelUpload,
+                                        modifier = Modifier.testTag("cancel_upload_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = stringResource(R.string.cd_cancel_upload),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Uploading voice note…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "$pct%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        } else {
+                            VoiceNoteBubbleContent(
+                                messageId = message.id,
+                                durationMs = message.durationMs,
+                                signedUrl = message.signedMediaUrl,
+                                playbackState = audioPlayback,
+                                tintColor = MaterialTheme.colorScheme.primary,
+                                onTogglePlay = onToggleVoicePlay,
+                                onSeek = onSeekVoice
+                            )
+                        }
                     }
 
                     MessageType.LOCATION -> {
@@ -1004,6 +1329,59 @@ private fun MessageBubble(
                         .padding(horizontal = 4.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun UploadProgressOverlay(
+    progress: Float?,
+    isCompressing: Boolean,
+    onCancel: () -> Unit
+) {
+    val pct = ((progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.48f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(contentAlignment = Alignment.Center) {
+                if (isCompressing || progress == null || progress <= 0.01f) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(52.dp)
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        progress = { progress.coerceIn(0f, 1f) },
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.25f),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(52.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier.testTag("cancel_upload_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.cd_cancel_upload),
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (isCompressing) stringResource(R.string.compressing_photo) else "$pct%",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }

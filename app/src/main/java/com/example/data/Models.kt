@@ -134,8 +134,13 @@ data class ChatMessage(
     val durationMs: Long? = null,
     val createdAt: String,
     val createdAtMillis: Long,
-    val senderProfile: Profile? = null
+    val senderProfile: Profile? = null,
+    val localPreviewUri: String? = null,
+    val uploadProgress: Float? = null,
+    val isCompressing: Boolean = false
 ) {
+    val isPending: Boolean
+        get() = uploadProgress != null || isCompressing || id.startsWith("pending-")
     fun previewText(currentUserId: String?): String {
         val prefix = if (currentUserId != null && senderId == currentUserId) "You: " else ""
         val body = when (messageType) {
@@ -204,3 +209,32 @@ sealed interface AppScreen {
     data class Conversation(val chatId: String) : AppScreen
     data class GroupInfo(val chatId: String) : AppScreen
 }
+
+enum class CallType(val wireValue: String) {
+    AUDIO("audio"),
+    VIDEO("video");
+
+    companion object {
+        fun fromWire(value: String?): CallType {
+            return when (value?.lowercase()?.trim()) {
+                "video" -> VIDEO
+                else -> AUDIO
+            }
+        }
+    }
+}
+
+@Immutable
+data class CallRecord(
+    val id: String,
+    val chatId: String,
+    val callerId: String,
+    val callType: CallType,
+    val status: String,
+    val createdAt: String,
+    val createdAtMillis: Long,
+    val callerProfile: Profile? = null,
+    val chatTitle: String? = null,
+    val isGroup: Boolean = false
+)
+

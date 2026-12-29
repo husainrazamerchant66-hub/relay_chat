@@ -29,6 +29,20 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private const val MAX_IMAGE_DIMENSION_PX = 1280
+private const val INITIAL_JPEG_QUALITY = 75
+private const val TARGET_IMAGE_BYTES = 350 * 1024
+private const val MAX_VIDEO_BYTES = 25 * 1024 * 1024
 
 data class PickedMedia(
     val bytes: ByteArray,
@@ -37,29 +51,71 @@ data class PickedMedia(
     val messageType: MessageType
 )
 
+fun createCameraCaptureUri(context: Context, isVideo: Boolean): Pair<File, Uri> {
+    val dir = File(context.cacheDir, "camera_capture").apply {
+        if (!exists()) mkdirs()
+    }
+    val prefix = if (isVideo) "cam_vid" else "cam_img"
+    val ext = if (isVideo) "mp4" else "jpg"
+    val file = File(dir, "${prefix}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.$ext")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    return file to uri
+}
+
+fun isVideoUri(context: Context, uri: Uri): Boolean {
+    val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
+    if (mime.startsWith("video/")) return true
+    if (mime.startsWith("image/")) return false
+    val path = uri.toString().lowercase(Locale.US)
+    return path.endsWith(".mp4") || path.endsWith(".mov") || path.endsWith(".webm") || path.endsWith(".mkv")
+}
+
 suspend fun readMediaFromUri(
     context: Context,
     uri: Uri,
-    maxBytes: Int = 25 * 1024 * 1024
+    forceVideo: Boolean? = null,
+    maxVideoBytes: Int = MAX_VIDEO_BYTES
 ): Result<PickedMedia> = withContext(Dispatchers.IO) {
     runCatching {
         val resolver = context.contentResolver
         val rawMime = resolver.getType(uri).orEmpty().lowercase(Locale.US)
-        val isVideo = rawMime.startsWith("video/")
-        val mimeType = when {
-            rawMime.isNotBlank() -> rawMime
-            isVideo -> "video/mp4"
-            else -> "image/jpeg"
+        val isVideo = forceVideo ?: isVideoUri(context, uri)
+
+        if (!isVideo) {
+            val compressedBytes = compressImageForUpload(context, uri)
+            val filename = "img_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.jpg"
+            return@runCatching PickedMedia(
+                bytes = compressedBytes,
+                filename = filename,
+                mimeType = "image/jpeg",
+                messageType = MessageType.IMAGE
+            )
         }
+
+        // Video: check declared size first to fail immediately without buffering huge files
+        val declaredSize = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else -1L
+                } else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+
+        if (declaredSize > maxVideoBytes) {
+            error("Video is too large (${declaredSize / (1024 * 1024)} MB). Max allowed is ${maxVideoBytes / (1024 * 1024)} MB.")
+        }
+
+        val mimeType = if (rawMime.startsWith("video/")) rawMime else "video/mp4"
         val ext = MimeTypeMap.getSingleton()
             .getExtensionFromMimeType(mimeType)
             ?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,8}")) }
-            ?: if (isVideo) "mp4" else "jpg"
+            ?: "mp4"
 
         val input = resolver.openInputStream(uri)
-            ?: error("Unable to open selected media file.")
+            ?: error("Unable to open selected video.")
 
-        val buffer = java.io.ByteArrayOutputStream()
+        val buffer = ByteArrayOutputStream()
         input.use { stream ->
             val chunk = ByteArray(16 * 1024)
             var total = 0
@@ -67,24 +123,108 @@ suspend fun readMediaFromUri(
                 val read = stream.read(chunk)
                 if (read <= 0) break
                 total += read
-                if (total > maxBytes) {
-                    error("File is too large (max ${maxBytes / (1024 * 1024)} MB).")
+                if (total > maxVideoBytes) {
+                    error("Video is too large (max ${maxVideoBytes / (1024 * 1024)} MB).")
                 }
                 buffer.write(chunk, 0, read)
             }
         }
         val bytes = buffer.toByteArray()
-        if (bytes.isEmpty()) error("Selected media file is empty.")
+        if (bytes.isEmpty()) error("Recorded or selected video is empty.")
 
-        val prefix = if (isVideo) "vid" else "img"
-        val filename = "${prefix}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.$ext"
+        val filename = "vid_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.$ext"
         PickedMedia(
             bytes = bytes,
             filename = filename,
             mimeType = mimeType,
-            messageType = if (isVideo) MessageType.VIDEO else MessageType.IMAGE
+            messageType = MessageType.VIDEO
         )
     }
+}
+
+private fun compressImageForUpload(context: Context, uri: Uri): ByteArray {
+    val resolver = context.contentResolver
+
+    // 1. Read EXIF orientation
+    val exifOrientation = runCatching {
+        resolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    // 2. Decode bounds first to prevent OOM on high-res photos
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, bounds)
+    } ?: error("Unable to open selected image.")
+
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        error("Could not decode image dimensions.")
+    }
+
+    var sampleSize = 1
+    var halfLongest = max(bounds.outWidth, bounds.outHeight) / 2
+    while (halfLongest / sampleSize >= MAX_IMAGE_DIMENSION_PX) {
+        sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    var bitmap = resolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOpts)
+    } ?: error("Unable to decode selected image.")
+
+    // 3. Apply EXIF rotation/flip + scale longest side to at most 1280px
+    val matrix = Matrix()
+    when (exifOrientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.postScale(-1f, 1f)
+        }
+    }
+
+    val rotated = if (!matrix.isIdentity) {
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+            if (it !== bitmap) bitmap.recycle()
+        }
+    } else bitmap
+    bitmap = rotated
+
+    val longest = max(bitmap.width, bitmap.height)
+    if (longest > MAX_IMAGE_DIMENSION_PX) {
+        val scale = MAX_IMAGE_DIMENSION_PX.toFloat() / longest.toFloat()
+        val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        if (scaled !== bitmap) bitmap.recycle()
+        bitmap = scaled
+    }
+
+    // 4. Compress to JPEG at 75% quality (step down gently only if still > ~350 KB)
+    val out = ByteArrayOutputStream()
+    var quality = INITIAL_JPEG_QUALITY
+    bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+    while (out.size() > TARGET_IMAGE_BYTES && quality > 50) {
+        quality = (quality - 10).coerceAtLeast(50)
+        out.reset()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+    }
+    bitmap.recycle()
+    return out.toByteArray()
 }
 
 class VoiceNoteRecorder(private val context: Context) {

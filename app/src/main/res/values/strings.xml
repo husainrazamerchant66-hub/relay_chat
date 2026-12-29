@@ -34,9 +34,15 @@
     <string name="chat_info">Chat Info</string>
     <string name="add_member">Add member</string>
     <string name="members_title">Members</string>
+    <string name="attach_camera">Camera</string>
     <string name="attach_photo">Photo</string>
     <string name="attach_video">Video</string>
     <string name="attach_location">Location</string>
+    <string name="camera_chooser_title">Camera</string>
+    <string name="camera_take_photo">Take Photo</string>
+    <string name="camera_record_video">Record Video (max 30s)</string>
+    <string name="cd_cancel_upload">Cancel upload</string>
+    <string name="compressing_photo">Optimizing…</string>
     <string name="share_location_title">Share Location Pin</string>
     <string name="use_current_location">My Location</string>
     <string name="send_location_pin">Send Pin</string>
@@ -60,4 +66,17 @@
     <string name="cd_toggle_password">Toggle password visibility</string>
     <string name="cd_hero_illustration">Floating chat bubbles and location pin illustration</string>
     <string name="cd_empty_chats">No chats yet illustration</string>
+    <string name="notification_channel_messages_name">Messages</string>
+    <string name="notification_channel_messages_description">Incoming chat messages and media alerts</string>
+    <string name="notification_permission_denied">Notifications are disabled. Enable them in Settings to get message alerts.</string>
+    <string name="cd_audio_call">Start voice call</string>
+    <string name="cd_video_call">Start video call</string>
+    <string name="incoming_voice_call">Incoming voice call</string>
+    <string name="incoming_video_call">Incoming video call</string>
+    <string name="incoming_group_voice_call">Incoming group voice call</string>
+    <string name="incoming_group_video_call">Incoming group video call</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_decline">Decline</string>
+    <string name="call_permissions_required">Microphone and camera permissions are needed to start calls.</string>
+    <string name="zego_config_missing">Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild the app.</string>
 </resources>

@@ -8,26 +8,40 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class SignUpResult(
     val session: AuthSession?,
     val requiresEmailConfirmation: Boolean
 )
+
+sealed interface RealtimeEvent {
+    data object DataChanged : RealtimeEvent
+    data class CallChanged(val eventType: String, val call: CallRecord) : RealtimeEvent
+}
 
 class SupabaseException(
     override val message: String,
@@ -322,6 +336,29 @@ class SupabaseClient(
         if (arr.length() == 0) return@withContext null
         parseProfile(arr.getJSONObject(0)).also { profileCache[it.id] = it }
     }
+
+    suspend fun updateFcmToken(userId: String, fcmToken: String?): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!isConfigured || userId.isBlank()) return@withContext false
+            val token = runCatching { requireAccessToken() }.getOrNull() ?: return@withContext false
+            val payload = JSONObject().apply {
+                if (fcmToken.isNullOrBlank()) {
+                    put("fcm_token", JSONObject.NULL)
+                } else {
+                    put("fcm_token", fcmToken.trim())
+                }
+            }
+            val request = Request.Builder()
+                .url("$rawUrl/rest/v1/profiles?id=eq.${urlEncode(userId)}")
+                .patch(payload.toString().toRequestBody(jsonMediaType))
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $token")
+                .header("Prefer", "return=minimal")
+                .header("Content-Type", "application/json")
+                .build()
+            val (status, _) = runCatching { executeForString(request) }.getOrDefault(0 to "")
+            status in 200..299
+        }
 
     suspend fun fetchProfiles(query: String = "", excludeUserId: String? = null): List<Profile> =
         withContext(Dispatchers.IO) {
@@ -703,14 +740,17 @@ class SupabaseClient(
         mimeType: String,
         messageType: MessageType,
         caption: String = "",
-        durationMs: Long? = null
+        durationMs: Long? = null,
+        onProgress: (Float) -> Unit = {}
     ): ChatMessage {
         val storagePath = uploadMediaToPrivateBucket(
             chatId = chatId,
             filename = filename,
             bytes = bytes,
-            mimeType = mimeType
+            mimeType = mimeType,
+            onProgress = { fraction -> onProgress((fraction * 0.92f).coerceIn(0f, 0.92f)) }
         )
+        onProgress(0.95f)
         val payload = JSONObject().apply {
             put("chat_id", chatId)
             put("sender_id", senderId)
@@ -729,7 +769,9 @@ class SupabaseClient(
             }
         }
         val created = insertMessageResilient(payload, senderId)
+        onProgress(0.98f)
         val signedUrl = runCatching { getSignedUrl(storagePath) }.getOrNull()
+        onProgress(1f)
         return created.copy(
             mediaPath = storagePath,
             signedMediaUrl = signedUrl,
@@ -796,27 +838,78 @@ class SupabaseClient(
         chatId: String,
         filename: String,
         bytes: ByteArray,
-        mimeType: String
+        mimeType: String,
+        onProgress: (Float) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
         val token = requireAccessToken()
         val safeChatId = sanitizePathSegment(chatId)
         val safeFilename = sanitizePathSegment(filename)
         val objectPath = "$safeChatId/$safeFilename"
 
+        val bodyWithProgress = ProgressByteArrayRequestBody(
+            bytes = bytes,
+            contentType = mimeType.toMediaType(),
+            onProgress = onProgress
+        )
+
         val request = Request.Builder()
             .url("$rawUrl/storage/v1/object/$MEDIA_BUCKET/$objectPath")
-            .post(bytes.toRequestBody(mimeType.toMediaType()))
+            .post(bodyWithProgress)
             .header("apikey", publishableKey)
             .header("Authorization", "Bearer $token")
             .header("x-upsert", "false")
             .header("Content-Type", mimeType)
             .build()
 
-        val (status, body) = executeForString(request)
+        val (status, body) = executeCancellableForString(request)
         if (status !in 200..299) {
             throw parseSupabaseError(status, body, "Media upload failed.")
         }
         objectPath
+    }
+
+    private suspend fun executeCancellableForString(request: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        val text = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+                        if (cont.isActive) cont.resume(res.code to text)
+                    }
+                }
+            })
+        }
+
+    private class ProgressByteArrayRequestBody(
+        private val bytes: ByteArray,
+        private val contentType: MediaType,
+        private val onProgress: (Float) -> Unit
+    ) : RequestBody() {
+        override fun contentType(): MediaType = contentType
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            val total = bytes.size.coerceAtLeast(1)
+            val chunkSize = 16 * 1024
+            var offset = 0
+            var lastReportedPercent = -1
+            while (offset < bytes.size) {
+                val count = minOf(chunkSize, bytes.size - offset)
+                sink.write(bytes, offset, count)
+                offset += count
+                val pct = ((offset.toFloat() / total.toFloat()) * 100f).toInt().coerceIn(0, 100)
+                if (pct == 100 || pct - lastReportedPercent >= 3) {
+                    lastReportedPercent = pct
+                    onProgress(offset.toFloat() / total.toFloat())
+                }
+            }
+        }
     }
 
     suspend fun getSignedUrl(objectPath: String, expiresInSec: Int = 3600): String =
@@ -910,10 +1003,124 @@ class SupabaseClient(
     }
 
     // -------------------------------------------------------------------------
+    // Calls Signaling (Supabase `calls` table)
+    // -------------------------------------------------------------------------
+
+    suspend fun createCall(
+        chatId: String,
+        callerId: String,
+        callType: CallType
+    ): CallRecord = withContext(Dispatchers.IO) {
+        val token = requireAccessToken()
+        val payload = JSONObject().apply {
+            put("chat_id", chatId)
+            put("caller_id", callerId)
+            put("call_type", callType.wireValue)
+            put("status", "ringing")
+        }
+        val request = Request.Builder()
+            .url("$rawUrl/rest/v1/calls")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("apikey", publishableKey)
+            .header("Authorization", "Bearer $token")
+            .header("Prefer", "return=representation")
+            .header("Content-Type", "application/json")
+            .build()
+
+        val (status, body) = executeForString(request)
+        if (status !in 200..299) {
+            throw parseSupabaseError(status, body, "Unable to start call.")
+        }
+        val arr = runCatching { JSONArray(body) }.getOrNull()
+        if (arr != null && arr.length() > 0) {
+            return@withContext parseCallRecord(arr.getJSONObject(0))
+        }
+        CallRecord(
+            id = "local-call-${System.currentTimeMillis()}",
+            chatId = chatId,
+            callerId = callerId,
+            callType = callType,
+            status = "ringing",
+            createdAt = nowIsoUtc(),
+            createdAtMillis = System.currentTimeMillis(),
+            callerProfile = profileCache[callerId]
+        )
+    }
+
+    suspend fun updateCallStatus(callId: String, statusValue: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!isConfigured || callId.isBlank() || callId.startsWith("local-call-")) {
+                return@withContext false
+            }
+            val token = runCatching { requireAccessToken() }.getOrNull() ?: return@withContext false
+            val payload = JSONObject().apply { put("status", statusValue) }
+            val request = Request.Builder()
+                .url("$rawUrl/rest/v1/calls?id=eq.${urlEncode(callId)}")
+                .patch(payload.toString().toRequestBody(jsonMediaType))
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer $token")
+                .header("Prefer", "return=minimal")
+                .header("Content-Type", "application/json")
+                .build()
+            val (status, _) = runCatching { executeForString(request) }.getOrDefault(0 to "")
+            status in 200..299
+        }
+
+    suspend fun fetchActiveRingingCall(
+        currentUserId: String,
+        chatIds: List<String>
+    ): CallRecord? = withContext(Dispatchers.IO) {
+        if (!isConfigured || chatIds.isEmpty()) return@withContext null
+        val token = runCatching { requireAccessToken() }.getOrNull() ?: return@withContext null
+        val inList = buildInClause(chatIds)
+        val request = Request.Builder()
+            .url(
+                "$rawUrl/rest/v1/calls?select=*&chat_id=in.$inList&status=eq.ringing" +
+                    "&caller_id=neq.${urlEncode(currentUserId)}&order=created_at.desc&limit=1"
+            )
+            .get()
+            .header("apikey", publishableKey)
+            .header("Authorization", "Bearer $token")
+            .build()
+        val (status, body) = runCatching { executeForString(request) }.getOrDefault(0 to "")
+        if (status !in 200..299) return@withContext null
+        val arr = runCatching { JSONArray(body) }.getOrNull() ?: return@withContext null
+        if (arr.length() == 0) return@withContext null
+        val record = parseCallRecord(arr.getJSONObject(0))
+        // Ignore stale ringing calls older than 90 seconds
+        val ageMs = System.currentTimeMillis() - record.createdAtMillis
+        if (record.createdAtMillis > 0L && ageMs > 90_000L) return@withContext null
+        val callerProfile = profileCache[record.callerId]
+            ?: runCatching { fetchProfileById(record.callerId) }.getOrNull()
+        record.copy(callerProfile = callerProfile)
+    }
+
+    suspend fun getCachedOrFetchProfile(userId: String): Profile? {
+        return profileCache[userId] ?: runCatching { fetchProfileById(userId) }.getOrNull()
+    }
+
+    private fun parseCallRecord(obj: JSONObject): CallRecord {
+        val createdAt = obj.optString("created_at").ifBlank { nowIsoUtc() }
+        val callerId = obj.optString("caller_id")
+        return CallRecord(
+            id = obj.optString("id"),
+            chatId = obj.optString("chat_id"),
+            callerId = callerId,
+            callType = CallType.fromWire(obj.optNullableString("call_type")),
+            status = obj.optString("status").ifBlank { "ringing" },
+            createdAt = createdAt,
+            createdAtMillis = parseIsoToMillis(createdAt).let {
+                if (it > 0L) it else System.currentTimeMillis()
+            },
+            callerProfile = profileCache[callerId]
+        )
+    }
+
+    // -------------------------------------------------------------------------
     // Supabase Realtime WebSocket
     // -------------------------------------------------------------------------
 
-    fun observeRealtimeChanges(): Flow<Unit> = callbackFlow {
+    fun observeRealtimeEvents(): Flow<RealtimeEvent> = callbackFlow {
         if (!isConfigured) {
             close()
             return@callbackFlow
@@ -931,7 +1138,7 @@ class SupabaseClient(
         val ws: WebSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val joinMessages = JSONObject().apply {
-                    put("topic", "realtime:public:messages")
+                    put("topic", "realtime:public:relay")
                     put("event", "phx_join")
                     put("payload", JSONObject().apply {
                         put("config", JSONObject().apply {
@@ -946,6 +1153,11 @@ class SupabaseClient(
                                     put("schema", "public")
                                     put("table", "chat_members")
                                 })
+                                put(JSONObject().apply {
+                                    put("event", "*")
+                                    put("schema", "public")
+                                    put("table", "calls")
+                                })
                             })
                         })
                         put("access_token", token)
@@ -958,9 +1170,26 @@ class SupabaseClient(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
                 val event = obj.optString("event")
-                if (event == "postgres_changes" || event == "INSERT" || event == "UPDATE") {
-                    trySend(Unit)
+                if (event != "postgres_changes" && event != "INSERT" && event != "UPDATE") return
+
+                val payload = obj.optJSONObject("payload")
+                val dataObj = payload?.optJSONObject("data")
+                val table = dataObj?.optString("table")?.takeIf { it.isNotBlank() }
+                    ?: payload?.optString("table").orEmpty()
+                val changeType = dataObj?.optString("type")?.takeIf { it.isNotBlank() }
+                    ?: payload?.optString("eventType")?.takeIf { it.isNotBlank() }
+                    ?: event
+
+                if (table.equals("calls", ignoreCase = true)) {
+                    val recordJson = dataObj?.optJSONObject("record")
+                        ?: payload?.optJSONObject("record")
+                        ?: payload?.optJSONObject("new")
+                    if (recordJson != null) {
+                        trySend(RealtimeEvent.CallChanged(changeType, parseCallRecord(recordJson)))
+                        return
+                    }
                 }
+                trySend(RealtimeEvent.DataChanged)
             }
         })
 
@@ -1126,6 +1355,9 @@ class SupabaseClient(
             ?: fallback
         val code = obj?.optNullableString("code")
         val friendly = when {
+            code.equals("email_address_invalid", ignoreCase = true) ||
+                msg.contains("is invalid", ignoreCase = true) && msg.contains("email", ignoreCase = true) ->
+                "Your Supabase project blocked internal username-only sign-up because it requires a verified mail domain. Sign in with a real email + password or configure a custom domain in Supabase Auth."
             msg.contains("invalid login credentials", ignoreCase = true) ->
                 "Incorrect @username or password."
             msg.contains("user already registered", ignoreCase = true) ->
@@ -1180,7 +1412,7 @@ class SupabaseClient(
         }
 
         private fun usernameToInternalEmail(normalizedUsername: String): String {
-            return "$normalizedUsername@users.relay.app"
+            return "$normalizedUsername@gmail.com"
         }
     }
 }

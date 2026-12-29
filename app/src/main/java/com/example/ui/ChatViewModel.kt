@@ -1,12 +1,17 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.calls.ZegoCallActivity
+import com.example.calls.ZegoConfig
 import com.example.data.AppScreen
 import com.example.data.AudioPlaybackState
 import com.example.data.AuthSession
+import com.example.data.CallRecord
+import com.example.data.CallType
 import com.example.data.ChatFilter
 import com.example.data.ChatMember
 import com.example.data.ChatMessage
@@ -14,10 +19,15 @@ import com.example.data.ChatSummary
 import com.example.data.LocationPin
 import com.example.data.MessageType
 import com.example.data.Profile
+import com.example.data.RealtimeEvent
 import com.example.data.SecureSessionStore
 import com.example.data.SupabaseClient
 import com.example.data.VoiceNotePlayer
+import com.example.data.isVideoUri
+import com.example.data.nowIsoUtc
 import com.example.data.readMediaFromUri
+import com.example.notifications.NotificationHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,7 +63,9 @@ data class ChatUiState(
     val errorBanner: String? = null,
     val infoBanner: String? = null,
     val showNewChatSheet: Boolean = false,
-    val audioPlayback: AudioPlaybackState = AudioPlaybackState()
+    val audioPlayback: AudioPlaybackState = AudioPlaybackState(),
+    val incomingCall: CallRecord? = null,
+    val isStartingCall: Boolean = false
 ) {
     val activeChat: ChatSummary?
         get() {
@@ -102,6 +114,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var realtimeJob: Job? = null
     private var pollingJob: Job? = null
     private var audioPollJob: Job? = null
+    private val activeUploadJobs = mutableMapOf<String, Job>()
+    private val activeTempFiles = mutableMapOf<String, File>()
+    private val dismissedCallIds = mutableSetOf<String>()
+    private var pendingNotificationChatId: String? = null
 
     init {
         viewModelScope.launch {
@@ -127,8 +143,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (valid != null) {
                 refreshChats(showSpinner = true)
                 startRealtimeSync()
+                syncFcmToken()
+                consumePendingNotificationChat()
             }
         }
+    }
+
+    fun syncFcmToken() {
+        val userId = _uiState.value.session?.user?.id ?: return
+        viewModelScope.launch {
+            val token = NotificationHelper.fetchFcmTokenOrNull(getApplication()) ?: return@launch
+            supabase.updateFcmToken(userId, token)
+        }
+    }
+
+    fun handleNotificationChatIntent(chatId: String?) {
+        val target = chatId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (_uiState.value.session != null) {
+            pendingNotificationChatId = null
+            openChat(target)
+            if (_uiState.value.chats.none { it.id == target }) {
+                refreshChats(showSpinner = false)
+            }
+        } else {
+            pendingNotificationChatId = target
+        }
+    }
+
+    private fun consumePendingNotificationChat() {
+        val target = pendingNotificationChatId ?: return
+        pendingNotificationChatId = null
+        openChat(target)
     }
 
     private fun startRealtimeSync() {
@@ -137,8 +182,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         realtimeJob = viewModelScope.launch {
             runCatching {
-                supabase.observeRealtimeChanges().collect {
-                    onRemoteChangeDetected()
+                supabase.observeRealtimeEvents().collect { event ->
+                    when (event) {
+                        is RealtimeEvent.CallChanged -> handleCallEvent(event.call)
+                        RealtimeEvent.DataChanged -> onRemoteChangeDetected()
+                    }
                 }
             }
         }
@@ -147,14 +195,133 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pollingJob = viewModelScope.launch {
             while (isActive) {
                 delay(6_000L)
-                if (_uiState.value.session != null) {
+                val userId = _uiState.value.session?.user?.id
+                if (userId != null) {
                     refreshChats(showSpinner = false)
                     val openChatId = (_uiState.value.currentScreen as? AppScreen.Conversation)?.chatId
                     if (openChatId != null) {
                         refreshMessages(openChatId, showSpinner = false, markRead = true)
                     }
+                    val chatIds = _uiState.value.chats.map { it.id }
+                    if (chatIds.isNotEmpty()) {
+                        val ringing = supabase.fetchActiveRingingCall(userId, chatIds)
+                        if (ringing != null) {
+                            handleCallEvent(ringing)
+                        } else if (_uiState.value.incomingCall != null) {
+                            _uiState.update { it.copy(incomingCall = null) }
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private fun handleCallEvent(call: CallRecord) {
+        val currentUserId = _uiState.value.session?.user?.id ?: return
+        if (call.callerId == currentUserId) return
+
+        val normalizedStatus = call.status.lowercase().trim()
+        if (normalizedStatus != "ringing") {
+            if (_uiState.value.incomingCall?.id == call.id) {
+                _uiState.update { it.copy(incomingCall = null) }
+            }
+            return
+        }
+
+        if (call.id in dismissedCallIds) return
+        val ageMs = System.currentTimeMillis() - call.createdAtMillis
+        if (call.createdAtMillis > 0L && ageMs > 90_000L) return
+
+        viewModelScope.launch {
+            val chat = _uiState.value.chats.firstOrNull { it.id == call.chatId }
+            val callerProfile = call.callerProfile ?: supabase.getCachedOrFetchProfile(call.callerId)
+            val enriched = call.copy(
+                callerProfile = callerProfile,
+                chatTitle = chat?.displayTitle(),
+                isGroup = chat?.isGroup == true
+            )
+            _uiState.update { state ->
+                if (enriched.id in dismissedCallIds) state else state.copy(incomingCall = enriched)
+            }
+        }
+    }
+
+    fun startCall(
+        chat: ChatSummary,
+        callType: CallType,
+        onLaunchIntent: (Intent) -> Unit
+    ) {
+        val user = _uiState.value.session?.user ?: return
+        if (!ZegoConfig.isConfigured) {
+            _uiState.update {
+                it.copy(errorBanner = "Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild.")
+            }
+            return
+        }
+        if (_uiState.value.isStartingCall) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isStartingCall = true, errorBanner = null) }
+            val createdCall = runCatching {
+                supabase.createCall(chat.id, user.id, callType)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isStartingCall = false,
+                        errorBanner = err.message ?: "Unable to start call."
+                    )
+                }
+            }.getOrNull() ?: return@launch
+
+            dismissedCallIds.add(createdCall.id)
+            _uiState.update { it.copy(isStartingCall = false) }
+            val intent = ZegoCallActivity.createIntent(
+                context = getApplication(),
+                callRecordId = createdCall.id,
+                chatId = chat.id,
+                userId = user.id,
+                userName = user.displayName.ifBlank { user.safeHandle },
+                callType = callType,
+                isGroup = chat.isGroup,
+                isCaller = true
+            )
+            onLaunchIntent(intent)
+        }
+    }
+
+    fun acceptIncomingCall(call: CallRecord, onLaunchIntent: (Intent) -> Unit) {
+        val user = _uiState.value.session?.user ?: return
+        dismissedCallIds.add(call.id)
+        _uiState.update { it.copy(incomingCall = null) }
+
+        if (!ZegoConfig.isConfigured) {
+            _uiState.update {
+                it.copy(errorBanner = "Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            runCatching { supabase.updateCallStatus(call.id, "accepted") }
+        }
+        val intent = ZegoCallActivity.createIntent(
+            context = getApplication(),
+            callRecordId = call.id,
+            chatId = call.chatId,
+            userId = user.id,
+            userName = user.displayName.ifBlank { user.safeHandle },
+            callType = call.callType,
+            isGroup = call.isGroup,
+            isCaller = false
+        )
+        onLaunchIntent(intent)
+    }
+
+    fun declineIncomingCall(call: CallRecord) {
+        dismissedCallIds.add(call.id)
+        _uiState.update { it.copy(incomingCall = null) }
+        viewModelScope.launch {
+            runCatching { supabase.updateCallStatus(call.id, "declined") }
         }
     }
 
@@ -217,6 +384,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 refreshChats(showSpinner = true)
                 startRealtimeSync()
+                syncFcmToken()
+                consumePendingNotificationChat()
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -270,6 +439,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     refreshChats(showSpinner = true)
                     startRealtimeSync()
+                    syncFcmToken()
+                    consumePendingNotificationChat()
                 }
             }.onFailure { err ->
                 _uiState.update {
@@ -287,9 +458,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun signOut() {
+        val userId = _uiState.value.session?.user?.id
+        NotificationHelper.activeChatId = null
+        pendingNotificationChatId = null
+        dismissedCallIds.clear()
         voicePlayer.release()
         stopRealtimeSync()
         viewModelScope.launch {
+            if (!userId.isNullOrBlank()) {
+                runCatching { supabase.updateFcmToken(userId, null) }
+            }
             supabase.signOut()
             _uiState.update {
                 ChatUiState(
@@ -322,6 +500,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openChat(chatId: String) {
+        NotificationHelper.activeChatId = chatId
         _uiState.update { state ->
             val updatedChats = state.chats.map {
                 if (it.id == chatId) it.copy(unreadCount = 0) else it
@@ -337,6 +516,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openGroupInfo(chatId: String) {
+        NotificationHelper.activeChatId = null
         _uiState.update {
             it.copy(currentScreen = AppScreen.GroupInfo(chatId), errorBanner = null)
         }
@@ -347,9 +527,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun navigateBack() {
         when (val current = _uiState.value.currentScreen) {
             is AppScreen.GroupInfo -> {
+                NotificationHelper.activeChatId = current.chatId
                 _uiState.update { it.copy(currentScreen = AppScreen.Conversation(current.chatId)) }
             }
             is AppScreen.Conversation -> {
+                NotificationHelper.activeChatId = null
                 voicePlayer.release()
                 _uiState.update { it.copy(currentScreen = AppScreen.ChatList) }
                 refreshChats(showSpinner = false)
@@ -535,7 +717,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { list ->
                 _uiState.update { state ->
                     val map = state.messagesByChat.toMutableMap()
-                    map[chatId] = list
+                    val pending = map[chatId].orEmpty().filter { it.isPending }
+                    map[chatId] = (list + pending).sortedBy { it.createdAtMillis }
                     state.copy(messagesByChat = map, isLoadingMessages = false)
                 }
                 if (markRead && currentUserId != null) {
@@ -597,43 +780,73 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendPickedMedia(chatId: String, uri: Uri) {
-        val userId = _uiState.value.session?.user?.id ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUploadingMedia = true, errorBanner = null) }
-            val pickedResult = readMediaFromUri(getApplication(), uri)
-            val picked = pickedResult.getOrElse { err ->
-                _uiState.update {
-                    it.copy(
-                        isUploadingMedia = false,
-                        errorBanner = err.message ?: "Could not read selected file."
-                    )
-                }
-                return@launch
-            }
+    fun sendPickedMedia(
+        chatId: String,
+        uri: Uri,
+        forceVideo: Boolean? = null,
+        cleanupFile: File? = null
+    ) {
+        val userId = _uiState.value.session?.user?.id ?: run {
+            cleanupFile?.delete()
+            return
+        }
+        val isVideo = forceVideo ?: isVideoUri(getApplication(), uri)
+        val pendingId = "pending-${UUID.randomUUID()}"
+        val nowMs = System.currentTimeMillis()
+        val optimisticMessage = ChatMessage(
+            id = pendingId,
+            chatId = chatId,
+            senderId = userId,
+            content = if (isVideo) "Video" else "Photo",
+            messageType = if (isVideo) MessageType.VIDEO else MessageType.IMAGE,
+            createdAt = nowIsoUtc(),
+            createdAtMillis = nowMs,
+            localPreviewUri = uri.toString(),
+            uploadProgress = 0f,
+            isCompressing = !isVideo
+        )
+        cleanupFile?.let { activeTempFiles[pendingId] = it }
+        appendLocalMessage(chatId, optimisticMessage)
+        updateUploadingFlag()
 
-            runCatching {
-                supabase.uploadAndSendMediaMessage(
+        val job = viewModelScope.launch {
+            _uiState.update { it.copy(errorBanner = null) }
+            try {
+                val picked = readMediaFromUri(
+                    context = getApplication(),
+                    uri = uri,
+                    forceVideo = forceVideo
+                ).getOrThrow()
+
+                updatePendingProgress(chatId, pendingId, progress = 0.02f, isCompressing = false)
+
+                val created = supabase.uploadAndSendMediaMessage(
                     chatId = chatId,
                     senderId = userId,
                     filename = picked.filename,
                     bytes = picked.bytes,
                     mimeType = picked.mimeType,
-                    messageType = picked.messageType
+                    messageType = picked.messageType,
+                    onProgress = { progress ->
+                        updatePendingProgress(chatId, pendingId, progress = progress, isCompressing = false)
+                    }
                 )
-            }.onSuccess { created ->
-                appendLocalMessage(chatId, created)
-                _uiState.update { it.copy(isUploadingMedia = false) }
+                replacePendingMessage(chatId, pendingId, created)
                 refreshChats(showSpinner = false)
-            }.onFailure { err ->
+            } catch (_: CancellationException) {
+                removePendingMessage(chatId, pendingId)
+            } catch (err: Throwable) {
+                removePendingMessage(chatId, pendingId)
                 _uiState.update {
-                    it.copy(
-                        isUploadingMedia = false,
-                        errorBanner = err.message ?: "Media upload failed."
-                    )
+                    it.copy(errorBanner = err.message ?: "Media upload failed.")
                 }
+            } finally {
+                activeUploadJobs.remove(pendingId)
+                activeTempFiles.remove(pendingId)?.delete()
+                updateUploadingFlag()
             }
         }
+        activeUploadJobs[pendingId] = job
     }
 
     fun sendVoiceNote(chatId: String, file: File, durationMs: Long) {
@@ -641,38 +854,67 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             file.delete()
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUploadingMedia = true, errorBanner = null) }
-            runCatching {
+        val pendingId = "pending-${UUID.randomUUID()}"
+        val optimisticMessage = ChatMessage(
+            id = pendingId,
+            chatId = chatId,
+            senderId = userId,
+            content = "Voice note",
+            messageType = MessageType.AUDIO,
+            durationMs = durationMs,
+            createdAt = nowIsoUtc(),
+            createdAtMillis = System.currentTimeMillis(),
+            uploadProgress = 0.02f,
+            isCompressing = false
+        )
+        activeTempFiles[pendingId] = file
+        appendLocalMessage(chatId, optimisticMessage)
+        updateUploadingFlag()
+
+        val job = viewModelScope.launch {
+            _uiState.update { it.copy(errorBanner = null) }
+            try {
                 val bytes = file.readBytes()
                 val filename = "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.m4a"
-                supabase.uploadAndSendMediaMessage(
+                val created = supabase.uploadAndSendMediaMessage(
                     chatId = chatId,
                     senderId = userId,
                     filename = filename,
                     bytes = bytes,
                     mimeType = "audio/mp4",
                     messageType = MessageType.AUDIO,
-                    durationMs = durationMs
+                    durationMs = durationMs,
+                    onProgress = { progress ->
+                        updatePendingProgress(chatId, pendingId, progress = progress, isCompressing = false)
+                    }
                 )
-            }.onSuccess { created ->
-                file.delete()
-                appendLocalMessage(chatId, created)
-                _uiState.update { it.copy(isUploadingMedia = false) }
+                replacePendingMessage(chatId, pendingId, created)
                 refreshChats(showSpinner = false)
-            }.onFailure { err ->
-                file.delete()
+            } catch (_: CancellationException) {
+                removePendingMessage(chatId, pendingId)
+            } catch (err: Throwable) {
+                removePendingMessage(chatId, pendingId)
                 _uiState.update {
-                    it.copy(
-                        isUploadingMedia = false,
-                        errorBanner = err.message ?: "Voice note upload failed."
-                    )
+                    it.copy(errorBanner = err.message ?: "Voice note upload failed.")
                 }
+            } finally {
+                activeUploadJobs.remove(pendingId)
+                activeTempFiles.remove(pendingId)?.delete()
+                updateUploadingFlag()
             }
         }
+        activeUploadJobs[pendingId] = job
+    }
+
+    fun cancelUpload(chatId: String, pendingMessageId: String) {
+        activeUploadJobs.remove(pendingMessageId)?.cancel()
+        activeTempFiles.remove(pendingMessageId)?.delete()
+        removePendingMessage(chatId, pendingMessageId)
+        updateUploadingFlag()
     }
 
     fun toggleVoicePlayback(message: ChatMessage) {
+        if (message.isPending) return
         val url = message.signedMediaUrl
         if (!url.isNullOrBlank()) {
             voicePlayer.toggle(message.id, url)
@@ -692,6 +934,47 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         voicePlayer.seekTo(messageId, fraction)
     }
 
+    private fun updateUploadingFlag() {
+        _uiState.update { it.copy(isUploadingMedia = activeUploadJobs.isNotEmpty()) }
+    }
+
+    private fun updatePendingProgress(
+        chatId: String,
+        pendingId: String,
+        progress: Float,
+        isCompressing: Boolean
+    ) {
+        _uiState.update { state ->
+            val list = state.messagesByChat[chatId] ?: return@update state
+            val updated = list.map { msg ->
+                if (msg.id == pendingId) {
+                    msg.copy(uploadProgress = progress.coerceIn(0f, 1f), isCompressing = isCompressing)
+                } else msg
+            }
+            val map = state.messagesByChat.toMutableMap().apply { put(chatId, updated) }
+            state.copy(messagesByChat = map)
+        }
+    }
+
+    private fun replacePendingMessage(chatId: String, pendingId: String, realMessage: ChatMessage) {
+        _uiState.update { state ->
+            val current = state.messagesByChat[chatId].orEmpty()
+            val merged = (current.filterNot { it.id == pendingId || it.id == realMessage.id } + realMessage)
+                .sortedBy { it.createdAtMillis }
+            val map = state.messagesByChat.toMutableMap().apply { put(chatId, merged) }
+            state.copy(messagesByChat = map)
+        }
+    }
+
+    private fun removePendingMessage(chatId: String, pendingId: String) {
+        _uiState.update { state ->
+            val current = state.messagesByChat[chatId] ?: return@update state
+            val updated = current.filterNot { it.id == pendingId }
+            val map = state.messagesByChat.toMutableMap().apply { put(chatId, updated) }
+            state.copy(messagesByChat = map)
+        }
+    }
+
     private fun appendLocalMessage(chatId: String, message: ChatMessage) {
         _uiState.update { state ->
             val current = state.messagesByChat[chatId].orEmpty()
@@ -704,6 +987,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        NotificationHelper.activeChatId = null
+        activeUploadJobs.values.forEach { it.cancel() }
+        activeUploadJobs.clear()
+        activeTempFiles.values.forEach { it.delete() }
+        activeTempFiles.clear()
         voicePlayer.release()
         stopRealtimeSync()
     }

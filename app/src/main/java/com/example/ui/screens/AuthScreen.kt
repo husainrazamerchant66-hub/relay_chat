@@ -22,8 +22,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -100,17 +101,28 @@ fun AuthScreen(
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            AsyncImage(
-                model = R.drawable.img_auth_hero,
-                contentDescription = stringResource(R.string.cd_hero_illustration),
-                placeholder = previewPainter,
-                error = previewPainter,
-                contentScale = ContentScale.Crop,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
                     .clip(RoundedCornerShape(24.dp))
-            )
+            ) {
+                AsyncImage(
+                    model = R.drawable.img_auth_hero,
+                    contentDescription = stringResource(R.string.cd_hero_illustration),
+                    placeholder = previewPainter,
+                    error = previewPainter,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isSystemInDarkTheme()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.22f))
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(18.dp))
 
@@ -219,7 +231,7 @@ fun AuthScreen(
                         onValueChange = { username = SupabaseClient.normalizeUsername(it) },
                         label = { Text(stringResource(R.string.label_username)) },
                         prefix = { Text("@") },
-                        leadingIcon = { Icon(Icons.Filled.AlternateEmail, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
                         supportingText = if (isSignUp) {
                             { Text("3–24 chars: letters, numbers, underscores") }
                         } else null,
