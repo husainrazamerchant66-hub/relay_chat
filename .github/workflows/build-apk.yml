@@ -31,7 +31,15 @@ jobs:
       - name: Make Gradle runnable
         run: chmod +x ./gradlew
       - name: Build Debug APK
-        run: ./gradlew assembleDebug
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          {
+            echo "VITE_SUPABASE_URL=${VITE_SUPABASE_URL}"
+            echo "VITE_SUPABASE_PUBLISHABLE_KEY=${VITE_SUPABASE_PUBLISHABLE_KEY}"
+          } >> local.properties
+          ./gradlew assembleDebug
       - name: Save APK for download
         uses: actions/upload-artifact@v4
         with:
