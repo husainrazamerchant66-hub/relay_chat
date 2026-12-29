@@ -1,12 +1,10 @@
 package com.example.ui
 
 import android.app.Application
-import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.calls.ZegoCallActivity
-import com.example.calls.ZegoConfig
+import com.example.calls.CallLauncher
 import com.example.data.AppScreen
 import com.example.data.AudioPlaybackState
 import com.example.data.AuthSession
@@ -271,20 +269,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun startCall(
         chat: ChatSummary,
         callType: CallType,
-        onLaunchIntent: (Intent) -> Unit
+        onOpenUrl: (String) -> Unit
     ) {
         val user = _uiState.value.session?.user ?: return
-        if (!ZegoConfig.isConfigured) {
+        if (chat.id.replace("-", "").isBlank()) {
             _uiState.update {
-                it.copy(errorBanner = "Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild.")
-            }
-            return
-        }
-        val sanitizedCallId = ZegoConfig.sanitizeId(chat.id)
-        val sanitizedUserId = ZegoConfig.sanitizeId(user.id)
-        if (sanitizedCallId.isEmpty() || sanitizedUserId.isEmpty()) {
-            _uiState.update {
-                it.copy(errorBanner = "Invalid chat or profile ID for calling.")
+                it.copy(errorBanner = "Invalid chat ID for calling.")
             }
             return
         }
@@ -305,56 +295,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             dismissedCallIds.add(createdCall.id)
             _uiState.update { it.copy(isStartingCall = false) }
+            val roomUrl = CallLauncher.buildRoomUrl(chat.id, callType)
             try {
-                val intent = ZegoCallActivity.createIntent(
-                    context = getApplication(),
-                    callRecordId = createdCall.id,
-                    chatId = sanitizedCallId,
-                    userId = sanitizedUserId,
-                    userName = user.displayName.trim().ifBlank { user.safeHandle.ifBlank { "Relay User" } },
-                    callType = callType,
-                    isGroup = chat.isGroup,
-                    isCaller = true
-                )
-                onLaunchIntent(intent)
+                onOpenUrl(roomUrl)
             } catch (t: Throwable) {
                 reportCallError(t)
             }
         }
     }
 
-    fun acceptIncomingCall(call: CallRecord, onLaunchIntent: (Intent) -> Boolean) {
-        val user = _uiState.value.session?.user ?: return
+    fun acceptIncomingCall(call: CallRecord, onOpenUrl: (String) -> Boolean) {
         dismissedCallIds.add(call.id)
         _uiState.update { it.copy(incomingCall = null) }
 
-        if (!ZegoConfig.isConfigured) {
+        if (call.chatId.replace("-", "").isBlank()) {
             _uiState.update {
-                it.copy(errorBanner = "Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild.")
-            }
-            return
-        }
-        val sanitizedCallId = ZegoConfig.sanitizeId(call.chatId)
-        val sanitizedUserId = ZegoConfig.sanitizeId(user.id)
-        if (sanitizedCallId.isEmpty() || sanitizedUserId.isEmpty()) {
-            _uiState.update {
-                it.copy(errorBanner = "Invalid chat or profile ID for calling.")
+                it.copy(errorBanner = "Invalid chat ID for calling.")
             }
             return
         }
 
+        val roomUrl = CallLauncher.buildRoomUrl(call.chatId, call.callType)
         try {
-            val intent = ZegoCallActivity.createIntent(
-                context = getApplication(),
-                callRecordId = call.id,
-                chatId = sanitizedCallId,
-                userId = sanitizedUserId,
-                userName = user.displayName.trim().ifBlank { user.safeHandle.ifBlank { "Relay User" } },
-                callType = call.callType,
-                isGroup = call.isGroup,
-                isCaller = false
-            )
-            if (onLaunchIntent(intent)) {
+            if (onOpenUrl(roomUrl)) {
                 viewModelScope.launch {
                     runCatching { supabase.updateCallStatus(call.id, "accepted") }
                 }

@@ -17,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.calls.CallLauncher
 import com.example.data.AppScreen
 import com.example.notifications.NotificationHelper
 import com.example.ui.ChatViewModel
@@ -126,17 +127,16 @@ class MainActivity : ComponentActivity() {
                                     onToggleVoicePlay = viewModel::toggleVoicePlayback,
                                     onSeekVoice = viewModel::seekVoicePlayback,
                                     onStartCall = { callType ->
-                                        viewModel.startCall(chat, callType) { callIntent ->
-                                            try {
-                                                startActivity(callIntent)
-                                            } catch (t: Throwable) {
-                                                viewModel.reportCallError(t)
-                                                Toast.makeText(
-                                                    this@MainActivity,
-                                                    "${t::class.java.simpleName}: ${t.message}",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }
+                                        viewModel.startCall(chat, callType) { roomUrl ->
+                                            CallLauncher.openCallUrl(this@MainActivity, roomUrl)
+                                                .onFailure { t ->
+                                                    viewModel.reportCallError(t)
+                                                    Toast.makeText(
+                                                        this@MainActivity,
+                                                        "${t::class.java.simpleName}: ${t.message}",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
                                         }
                                     },
                                     onDismissError = viewModel::clearBanners
@@ -216,19 +216,17 @@ class MainActivity : ComponentActivity() {
                         IncomingCallScreen(
                             call = ringingCall,
                             onAccept = {
-                                viewModel.acceptIncomingCall(ringingCall) { callIntent ->
-                                    try {
-                                        startActivity(callIntent)
-                                        true
-                                    } catch (t: Throwable) {
-                                        viewModel.reportCallError(t)
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "${t::class.java.simpleName}: ${t.message}",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                        false
-                                    }
+                                viewModel.acceptIncomingCall(ringingCall) { roomUrl ->
+                                    CallLauncher.openCallUrl(this@MainActivity, roomUrl)
+                                        .onFailure { t ->
+                                            viewModel.reportCallError(t)
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "${t::class.java.simpleName}: ${t.message}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                        .isSuccess
                                 }
                             },
                             onDecline = { viewModel.declineIncomingCall(ringingCall) }

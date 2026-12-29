@@ -78,7 +78,6 @@
     <string name="action_accept">Accept</string>
     <string name="action_decline">Decline</string>
     <string name="call_permissions_required">Microphone and camera permissions are needed to start calls.</string>
-    <string name="zego_config_missing">Set ZEGO_APP_ID and ZEGO_APP_SIGN in the AI Studio Secrets panel, then rebuild the app.</string>
     <string name="profile_title">Profile</string>
     <string name="profile_photo_hint">Tap your photo to change it</string>
     <string name="profile_photo_updated">Profile photo updated.</string>
